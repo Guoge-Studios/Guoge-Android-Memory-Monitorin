@@ -1,0 +1,57 @@
+plugins {
+    id 'com.android.application'
+}
+
+def releaseSigning = [
+    System.getenv('GAMM_KEYSTORE'),
+    System.getenv('GAMM_STORE_PASSWORD'),
+    System.getenv('GAMM_KEY_ALIAS'),
+    System.getenv('GAMM_KEY_PASSWORD')
+]
+
+android {
+    namespace 'com.ges.gamm'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.ges.gamm'
+        minSdk 31
+        targetSdk 35
+        versionCode providers.gradleProperty('gammVersionCode').get().toInteger()
+        versionName providers.gradleProperty('gammVersionName').get()
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        aidl true
+    }
+
+    signingConfigs {
+        if (releaseSigning.every { it }) {
+            release {
+                storeFile file(releaseSigning[0])
+                storePassword releaseSigning[1]
+                keyAlias releaseSigning[2]
+                keyPassword releaseSigning[3]
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (releaseSigning.every { it }) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation 'dev.rikka.shizuku:api:13.1.5'
+    implementation 'dev.rikka.shizuku:provider:13.1.5'
+    testImplementation 'junit:junit:4.13.2'
+}
