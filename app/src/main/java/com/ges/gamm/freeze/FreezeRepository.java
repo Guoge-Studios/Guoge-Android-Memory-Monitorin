@@ -1,5 +1,6 @@
 package com.ges.gamm.freeze;
 
+import android.app.admin.DeviceAdminReceiver;
 import android.app.admin.DevicePolicyManager;
 import android.content.ComponentName;
 import android.content.Context;
@@ -74,29 +75,20 @@ public final class FreezeRepository implements AutoCloseable {
     private List<Candidate> candidates(Set<String> tracked) {
         Set<String> protectedPackages = protectedPackages();
         List<Candidate> result = new ArrayList<>();
-        for (String id : launcherPackages()) {
-            if (protectedPackages.contains(id) || tracked.contains(id)) continue;
+        for (ApplicationInfo info : packages.getInstalledApplications(0)) {
+            String id = info.packageName;
+            if (tracked.contains(id)) continue;
             try {
-                ApplicationInfo info = packages.getApplicationInfo(id, 0);
                 if (eligible(info, protectedPackages)
                         && FreezePolicy.canFreeze(packages.getApplicationEnabledSetting(id), info.enabled)) {
                     result.add(new Candidate(id, label(info)));
                 }
-            } catch (PackageManager.NameNotFoundException | IllegalArgumentException ignored) {
+            } catch (IllegalArgumentException ignored) {
                 // App removed while building the list.
             }
         }
         result.sort((a, b) -> a.label().compareToIgnoreCase(b.label()));
         return result;
-    }
-
-    private Set<String> launcherPackages() {
-        Set<String> ids = new HashSet<>();
-        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        for (ResolveInfo resolved : packages.queryIntentActivities(launcher, 0)) {
-            ids.add(resolved.activityInfo.packageName);
-        }
-        return ids;
     }
 
     private Set<String> protectedPackages() {
@@ -106,8 +98,13 @@ public final class FreezeRepository implements AutoCloseable {
         for (ResolveInfo resolved : packages.queryIntentActivities(home, 0)) {
             ids.add(resolved.activityInfo.packageName);
         }
-        TelecomManager telecom = context.getSystemService(TelecomManager.class);
-        if (telecom != null) ids.add(telecom.getDefaultDialerPackage());
+        addActivities(ids, new Intent(Intent.ACTION_DIAL));
+        try {
+            TelecomManager telecom = context.getSystemService(TelecomManager.class);
+            if (telecom != null) ids.add(telecom.getDefaultDialerPackage());
+        } catch (SecurityException ignored) {
+            // Dialer intent handlers are already protected.
+        }
         try {
             ids.add(Telephony.Sms.getDefaultSmsPackage(context));
         } catch (SecurityException ignored) {
@@ -115,16 +112,37 @@ public final class FreezeRepository implements AutoCloseable {
         }
         addActivities(ids, new Intent(Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:")));
         addActivities(ids, new Intent(Intent.ACTION_ASSIST));
-        DevicePolicyManager policy = context.getSystemService(DevicePolicyManager.class);
-        List<ComponentName> admins = policy == null ? null : policy.getActiveAdmins();
-        if (admins != null) for (ComponentName admin : admins) ids.add(admin.getPackageName());
+        for (ResolveInfo resolved : packages.queryBroadcastReceivers(
+                new Intent(DeviceAdminReceiver.ACTION_DEVICE_ADMIN_ENABLED), 0)) {
+            ids.add(resolved.activityInfo.packageName);
+        }
+        try {
+            DevicePolicyManager policy = context.getSystemService(DevicePolicyManager.class);
+            List<ComponentName> admins = policy == null ? null : policy.getActiveAdmins();
+            if (admins != null) for (ComponentName admin : admins) ids.add(admin.getPackageName());
+        } catch (SecurityException ignored) {
+            // Declared device-admin receivers are already protected.
+        }
         for (ResolveInfo resolved : packages.queryIntentServices(new Intent(VpnService.SERVICE_INTERFACE), 0)) {
             ids.add(resolved.serviceInfo.packageName);
+        }
+        for (String action : Arrays.asList("android.view.InputMethod",
+                "android.accessibilityservice.AccessibilityService",
+                "android.service.notification.NotificationListenerService",
+                "android.service.voice.VoiceInteractionService")) {
+            for (ResolveInfo resolved : packages.queryIntentServices(new Intent(action), 0)) {
+                ids.add(resolved.serviceInfo.packageName);
+            }
         }
         for (String setting : Arrays.asList(Settings.Secure.DEFAULT_INPUT_METHOD,
                 Settings.Secure.ENABLED_INPUT_METHODS, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
                 "enabled_notification_listeners", "assistant", "voice_interaction_service")) {
-            String value = Settings.Secure.getString(context.getContentResolver(), setting);
+            String value;
+            try {
+                value = Settings.Secure.getString(context.getContentResolver(), setting);
+            } catch (SecurityException ignored) {
+                continue;
+            }
             if (value == null) continue;
             for (String entry : value.split(":")) {
                 ComponentName component = ComponentName.unflattenFromString(entry.split(";", 2)[0]);
@@ -170,7 +188,7 @@ public final class FreezeRepository implements AutoCloseable {
                         throw new IllegalStateException("没有可恢复的 GAMM 冻结状态");
                     }
                 } else {
-                    if (active.containsKey(id) || !launcherPackages().contains(id)
+                    if (active.containsKey(id)
                             || !eligible(state.info(), protectedPackages())
                             || !FreezePolicy.canFreeze(state.setting(), state.info().enabled)) {
                         throw new IllegalStateException("应用当前状态不允许冻结");

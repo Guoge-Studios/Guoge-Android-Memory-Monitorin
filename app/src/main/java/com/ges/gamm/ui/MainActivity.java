@@ -3,6 +3,7 @@ package com.ges.gamm.ui;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -17,6 +18,10 @@ import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.DynamicDrawableSpan;
+import android.text.style.ImageSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -24,6 +29,7 @@ import android.view.WindowManager;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -36,7 +42,11 @@ import com.ges.gamm.memory.MemoryData;
 import com.ges.gamm.memory.MemoryData.Process;
 import com.ges.gamm.memory.MemoryData.Snapshot;
 import com.ges.gamm.memory.MemoryRepository;
+import com.ges.gamm.memory.ProcessCsv;
+import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
@@ -54,10 +64,12 @@ import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
     private static final int EXPORT_REQUEST = 17;
+    private static final int PROCESS_EXPORT_REQUEST = 18;
+    private static final int[] SAMPLE_SECONDS = {5, 10, 30};
     private static final int PAGE_SIZE = 35;
     private static final int[] NAV_ICONS = {R.drawable.ic_dashboard, R.drawable.ic_processes,
-            R.drawable.ic_freeze, R.drawable.ic_history};
-    private static final String[] NAV_LABELS = {"概览", "进程", "冻结", "日志"};
+            R.drawable.ic_freeze, R.drawable.ic_history, R.drawable.ic_settings};
+    private static final String[] NAV_LABELS = {"概览", "进程", "冻结", "日志", "设置"};
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final List<Float> trend = new ArrayList<>();
@@ -71,7 +83,14 @@ public final class MainActivity extends Activity {
     private LinearLayout shell, nav, page, dynamic;
     private ScrollView scroll;
     private TextView accessChip;
-    private Snapshot snapshot;
+    private Snapshot snapshot, processSample;
+    private SharedPreferences preferences;
+    private boolean professional, showAlerts, animatePages;
+    private int sampleChoice;
+    private boolean candidatesLoaded, candidateReadFailed;
+    private String journalError = "";
+    private File pendingProcessCsv;
+    private boolean capturingExport;
     private FreezeRepository.Overview overview;
     private int tab, processFilter, processLimit = PAGE_SIZE, freezeLimit = PAGE_SIZE;
     private String processQuery = "", freezeQuery = "", freezeStatus = "";
@@ -82,7 +101,17 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        if (state != null) tab = state.getInt("tab");
+        if (state != null) {
+            tab = state.getInt("tab");
+            String pending = state.getString("process_csv");
+            if (pending != null) pendingProcessCsv = new File(getCacheDir(), pending);
+        }
+        preferences = getSharedPreferences("display", MODE_PRIVATE);
+        professional = preferences.getBoolean("professional", false);
+        showAlerts = preferences.getBoolean("alerts", true);
+        animatePages = preferences.getBoolean("animations", true);
+        byPss = preferences.getBoolean("sort_pss", true);
+        sampleChoice = Math.max(0, Math.min(SAMPLE_SECONDS.length - 1, preferences.getInt("interval", 0)));
         palette = new Palette(this);
         access = new Access(this, () -> handler.post(this::onAccessChanged));
         memory = new MemoryRepository(getApplicationContext(), access);
@@ -104,6 +133,7 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putInt("tab", tab);
         state.putString("mode", access.mode().name());
+        if (pendingProcessCsv != null) state.putString("process_csv", pendingProcessCsv.getName());
         super.onSaveInstanceState(state);
     }
 
@@ -111,7 +141,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         requestSample(false);
-        if (tab >= 2) requestJournal();
+        if (isJournalPage()) requestJournal();
     }
 
     @Override protected void onPause() {
@@ -157,7 +187,7 @@ public final class MainActivity extends Activity {
         brand.addView(text("GAMM", 22, palette.text, true));
         brand.addView(text("Android 内存监控", 12, palette.secondary, false));
         appBar.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
-        accessChip = button(access.mode().label, R.drawable.ic_key, false, this::showAccess);
+        accessChip = button(access.mode().label, null, false, this::showAccess);
         appBar.addView(accessChip);
         shell.addView(appBar);
 
@@ -171,6 +201,8 @@ public final class MainActivity extends Activity {
         shell.addView(nav, new LinearLayout.LayoutParams(-1, -2));
     }
 
+    private boolean isJournalPage() { return tab == 2 || tab == 3; }
+
     private void updateNav() {
         nav.removeAllViews();
         for (int i = 0; i < NAV_LABELS.length; i++) {
@@ -178,25 +210,28 @@ public final class MainActivity extends Activity {
             boolean current = i == tab;
             LinearLayout item = column();
             item.setGravity(Gravity.CENTER);
+            item.setMinimumHeight(dp(58));
             item.setPadding(0, dp(3), 0, dp(3));
             item.setBackground(clickBackground(Color.TRANSPARENT, 18));
             item.setContentDescription(NAV_LABELS[i]);
             item.setSelected(current);
             ImageView image = icon(NAV_ICONS[i], current ? palette.onContainer : palette.secondary);
-            image.setPadding(dp(20), dp(5), dp(20), dp(5));
-            if (current) image.setBackground(round(palette.primaryContainer, 16));
-            item.addView(image, new LinearLayout.LayoutParams(dp(64), dp(34)));
+            FrameLayout indicator = new FrameLayout(this);
+            if (current) indicator.setBackground(round(palette.primaryContainer, 16));
+            indicator.addView(image, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+            item.addView(indicator, new LinearLayout.LayoutParams(dp(48), dp(32)));
             TextView label = text(NAV_LABELS[i], 12, current ? palette.text : palette.secondary, current);
+            label.setGravity(Gravity.CENTER);
             label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             item.addView(label);
             item.setOnClickListener(v -> {
                 if (tab == destination) return;
                 tab = destination;
                 showPage(true);
-                if (tab >= 2) requestJournal();
+                if (isJournalPage()) requestJournal();
                 if (tab == 1 && lastProcessSample == 0) requestSample(true);
             });
-            nav.addView(item, new LinearLayout.LayoutParams(0, dp(58), 1));
+            nav.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
         }
     }
 
@@ -207,12 +242,13 @@ public final class MainActivity extends Activity {
         page.setPadding(dp(20), dp(15), dp(20), dp(18));
         page.setFocusableInTouchMode(true);
         scroll.addView(page, new ScrollView.LayoutParams(-1, -2));
-        if (tab == 0) title("内存概览", "RAM、交换空间与进程内存趋势", R.drawable.ic_refresh,
+        if (tab == 0) title("内存概览", professional ? "RAM、交换空间与进程内存趋势" : "查看手机内存还剩多少", R.drawable.ic_refresh,
                 "刷新内存", () -> requestSample(true));
         if (tab == 1) {
-            title("进程内存", "查看应用与系统进程，每项可打开详情", R.drawable.ic_refresh,
-                    "刷新进程", () -> requestSample(true));
-            search("按名称、PID 或 UID 搜索", processQuery, query -> {
+            title(professional ? "进程内存" : "应用内存",
+                    professional ? "查看应用与系统进程，每项可打开详情" : "查看哪些应用占用较多内存",
+                    R.drawable.ic_refresh, "刷新进程", () -> requestSample(true));
+            search(professional ? "按名称、PID 或 UID 搜索" : "按应用名称搜索", processQuery, query -> {
                 processQuery = query;
                 processLimit = PAGE_SIZE;
                 render();
@@ -229,12 +265,14 @@ public final class MainActivity extends Activity {
         }
         if (tab == 3) title("操作日志", "冻结、恢复和状态核对均记录在本机",
                 R.drawable.ic_download, "导出 CSV", this::chooseExport);
+        if (tab == 4) title("设置", "显示、采样与使用帮助", R.drawable.ic_settings,
+                "打开使用教程", () -> showGuide("使用教程", R.string.guide));
         dynamic = column();
         page.addView(dynamic, new LinearLayout.LayoutParams(-1, -2));
         render();
         scroll.scrollTo(0, 0);
         page.requestFocus();
-        if (animate) {
+        if (animate && animatePages) {
             page.setAlpha(0f);
             page.setTranslationY(dp(8));
             page.animate().alpha(1f).translationY(0).setDuration(180).start();
@@ -315,7 +353,10 @@ public final class MainActivity extends Activity {
                 sampling = false;
                 if (observed != null && mode == access.mode()) {
                     snapshot = observed;
-                    if (processes) lastProcessSample = started;
+                    if (processes) {
+                        lastProcessSample = started;
+                        processSample = observed;
+                    }
                     if (trend.size() == 60) trend.remove(0);
                     trend.add(snapshot.usedRatio());
                     if (tab == 0 || (tab == 1 && (processes || previous == null))) render();
@@ -325,7 +366,7 @@ public final class MainActivity extends Activity {
                 if (resample) {
                     resample = false;
                     if (resumed) requestSample(true);
-                } else if (resumed) handler.postDelayed(tick, 5000);
+                } else if (resumed) handler.postDelayed(tick, SAMPLE_SECONDS[sampleChoice] * 1000L);
             });
         });
     }
@@ -336,7 +377,8 @@ public final class MainActivity extends Activity {
             return;
         }
         readingJournal = true;
-        boolean candidates = tab == 2 && access.mode() == Access.Mode.ROOT;
+        boolean candidates = tab == 2;
+        if (candidates) candidateReadFailed = false;
         WORK.execute(() -> {
             FreezeRepository.Overview value = null;
             try {
@@ -348,6 +390,13 @@ public final class MainActivity extends Activity {
             handler.post(() -> {
                 if (destroyed) return;
                 readingJournal = false;
+                journalError = result == null ? "读取应用或日志失败，请点刷新重试。" : "";
+                if (candidates) {
+                    candidatesLoaded = result != null;
+                    candidateReadFailed = result == null;
+                } else if (result != null) {
+                    candidatesLoaded = false;
+                }
                 if (result != null) {
                     overview = result;
                     if (candidates) {
@@ -356,17 +405,16 @@ public final class MainActivity extends Activity {
                         selected.retainAll(available);
                     }
                 } else {
-                    freezeStatus = "应用列表或操作日志读取失败，请刷新重试";
-                    message(freezeStatus);
+                    message(journalError);
                 }
-                if (tab >= 2) render();
+                if (isJournalPage()) render();
                 if (refreshJournal) {
                     refreshJournal = false;
                     requestJournal();
-                } else if (tab >= 2 && overview != null
+                } else if (isJournalPage() && overview != null
                         && overview.owned().stream().anyMatch(owned -> !owned.ready())) {
                     handler.postDelayed(() -> {
-                        if (resumed && tab >= 2 && !working) requestJournal();
+                        if (resumed && isJournalPage() && !working) requestJournal();
                     }, 15_000);
                 }
             });
@@ -380,10 +428,11 @@ public final class MainActivity extends Activity {
         if (mode != observedMode) {
             observedMode = mode;
             snapshot = null;
+            processSample = null;
             lastProcessSample = 0;
             selected.clear();
             requestSample(true);
-            if (tab >= 2) requestJournal();
+            if (isJournalPage()) requestJournal();
             render();
         }
         if (!access.notice().isEmpty()) message(access.notice());
@@ -397,6 +446,7 @@ public final class MainActivity extends Activity {
             case 1 -> renderProcesses();
             case 2 -> renderFreeze();
             case 3 -> renderHistory();
+            case 4 -> renderSettings();
             default -> throw new IllegalStateException("Unknown tab");
         }
     }
@@ -422,8 +472,9 @@ public final class MainActivity extends Activity {
         usage.setContentDescription("已用内存 " + percent + "%");
         hero.addView(usage, new LinearLayout.LayoutParams(-1, dp(10)));
         space(hero, 10);
-        hero.addView(text("可用 " + size(data.availableKb()) + "   ·   低内存阈值 "
-                + size(data.thresholdKb()), 12, palette.onContainer, false));
+        String available = "可用 " + size(data.availableKb());
+        if (professional) available += "   ·   低内存阈值 " + size(data.thresholdKb());
+        hero.addView(text(available, 12, palette.onContainer, false));
         add(hero);
 
         if (data.low()) {
@@ -431,6 +482,66 @@ public final class MainActivity extends Activity {
             coloredHeading(warning, R.drawable.ic_warning, "Android 已报告低内存", palette.onAlert);
             add(warning);
         }
+        addBreakdown(data);
+        renderTrend();
+        if (professional) renderMemoryStats(data);
+        renderAnalysis(data);
+        TextView copyright = text("Guoge Android Memory Monitoring\n© 2026 Guoge Studios", 12, palette.secondary, false);
+        copyright.setGravity(Gravity.CENTER);
+        dynamic.addView(copyright);
+    }
+
+    private void addBreakdown(Snapshot data) {
+        LinearLayout card = panel(palette.card, 24);
+        coloredHeading(card, R.drawable.ic_analytics, "已用内存构成", palette.text);
+        space(card, 8);
+        Snapshot measured = processSample;
+        boolean hasSample = measured != null && measured.mode() == data.mode();
+        MemoryData.Breakdown breakdown = MemoryData.breakdown(hasSample ? measured : data);
+        int[] colors = {palette.primary, palette.onAlert, palette.secondary};
+        String[] labels = {"系统进程", "用户软件进程", "未知占用"};
+        long[] sizes = {breakdown.systemKb(), breakdown.appsKb(), breakdown.unknownKb()};
+        boolean hasPss = breakdown.measured() > 0;
+        LinearLayout bar = row();
+        bar.setBackground(round(palette.elevated, 8));
+        bar.setClipToOutline(true);
+        bar.setGravity(Gravity.FILL_VERTICAL);
+        bar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        for (int i = 0; i < sizes.length; i++) {
+            if (sizes[i] == 0) continue;
+            View segment = new View(this);
+            segment.setBackgroundColor(colors[i]);
+            bar.addView(segment, new LinearLayout.LayoutParams(0, -1, sizes[i]));
+        }
+        card.addView(bar, new LinearLayout.LayoutParams(-1, dp(13)));
+        space(card, 6);
+        for (int i = 0; i < sizes.length; i++) {
+            LinearLayout legend = row();
+            View swatch = new View(this);
+            swatch.setBackground(round(colors[i], 4));
+            legend.addView(swatch, new LinearLayout.LayoutParams(dp(9), dp(9)));
+            spaceHorizontal(legend, 8);
+            LinearLayout values = column();
+            pair(values, labels[i], !hasPss && i < 2 ? "未采集" : size(sizes[i]));
+            legend.addView(values, new LinearLayout.LayoutParams(0, -2, 1));
+            card.addView(legend);
+        }
+        if (!hasPss) {
+            card.addView(text(data.mode() == Access.Mode.LOCAL ? "授权后才能区分系统和应用占用。"
+                    : "设备未返回可用的进程内存数据。", 12, palette.secondary, false));
+        } else if (professional) {
+            card.addView(text("按 PSS 汇总 · " + breakdown.measured() + " 个进程 · "
+                    + DateFormat.getTimeInstance().format(new Date((hasSample ? measured : data).timestamp()))
+                    + "\n未知占用 = 总 RAM − 可用 RAM − 已统计 PSS。", 12, palette.secondary, false));
+        }
+        if (breakdown.excessKb() > 0) {
+            card.addView(text("本次进程估算合计比设备已用内存多 " + size(breakdown.excessKb())
+                    + "，未知占用按 0 显示。", 12, palette.secondary, false));
+        }
+        add(card);
+    }
+
+    private void renderTrend() {
         LinearLayout chart = panel(palette.card, 24);
         coloredHeading(chart, R.drawable.ic_analytics, "本次会话的内存趋势", palette.text);
         space(chart, 12);
@@ -438,9 +549,11 @@ public final class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(-1, dp(120)));
         space(chart, 6);
         chart.addView(text("已用 RAM · " + trend.size() + " 个采样点 · "
-                + DateFormat.getTimeInstance().format(new Date(data.timestamp())), 12, palette.secondary, false));
+                + DateFormat.getTimeInstance().format(new Date(snapshot.timestamp())), 12, palette.secondary, false));
         add(chart);
+    }
 
+    private void renderMemoryStats(Snapshot data) {
         LinearLayout stats = panel(palette.card, 24);
         coloredHeading(stats, R.drawable.ic_chip, "内存明细", palette.text);
         space(stats, 10);
@@ -457,18 +570,20 @@ public final class MainActivity extends Activity {
         stats.addView(text("PSI 依次为部分任务停滞与全部非空闲任务停滞的时间比例。", 12,
                 palette.secondary, false));
         add(stats);
+    }
 
+    private void renderAnalysis(Snapshot data) {
         LinearLayout analysis = panel(palette.card, 24);
-        coloredHeading(analysis, R.drawable.ic_analytics, "应用 PSS 排名", palette.text);
+        coloredHeading(analysis, R.drawable.ic_analytics, professional ? "应用 PSS 排名" : "占用较多的应用", palette.text);
         space(analysis, 8);
         if (data.mode() == Access.Mode.LOCAL) {
-            analysis.addView(text("连接 Shizuku 或 Root 后可查看 PSS 排名与异常提示。", 14,
+            analysis.addView(text("授权后可查看各应用的内存占用。", 14,
                     palette.secondary, false));
             space(analysis, 8);
             analysis.addView(button("选择授权", R.drawable.ic_key, true, this::showAccess));
         } else {
             long measured = data.processes().stream().filter(p -> p.pssKb() >= 0).count();
-            analysis.addView(text("已采集 " + data.processes().size() + " 个进程 · " + measured + " 个有 PSS",
+            if (professional) analysis.addView(text("已采集 " + data.processes().size() + " 个进程 · " + measured + " 个有 PSS",
                     13, palette.secondary, false));
             List<MemoryData.AppUsage> top = MemoryData.appUsage(data.processes());
             for (int i = 0; i < Math.min(3, top.size()); i++) {
@@ -481,7 +596,8 @@ public final class MainActivity extends Activity {
         }
         add(analysis);
 
-        if (data.mode() != Access.Mode.LOCAL) {
+        if (showAlerts && data.mode() != Access.Mode.LOCAL
+                && (professional || !data.alerts().isEmpty())) {
             LinearLayout alerts = panel(data.alerts().isEmpty() ? palette.card : palette.alert, 24);
             int color = data.alerts().isEmpty() ? palette.text : palette.onAlert;
             coloredHeading(alerts, R.drawable.ic_warning, "内存异常提示", color);
@@ -496,6 +612,7 @@ public final class MainActivity extends Activity {
                 MemoryData.Alert alert = data.alerts().get(i);
                 MemoryData.AppUsage app = alert.app();
                 String reason = alert.heavy() ? "占用偏高 · PSS " + size(app.pssKb()) : "PSS 快速上升";
+                if (!professional) reason = alert.heavy() ? "内存占用较高" : "内存占用快速上升";
                 if (alert.growthKb() > 0) reason += " · 增长 " + size(alert.growthKb());
                 if (app.measured() < app.processes()) reason += " · 仅统计可读取进程";
                 alerts.addView(item(app.name(), reason, "", () -> {
@@ -508,13 +625,10 @@ public final class MainActivity extends Activity {
             }
             if (data.alerts().size() > limit) alerts.addView(text("共 " + data.alerts().size() + " 个应用命中",
                     12, color, false));
-            alerts.addView(text("阈值为 PSS 达到 384 MiB 与物理内存 10% 中的较大值，"
+            if (professional) alerts.addView(text("阈值为 PSS 达到 384 MiB 与物理内存 10% 中的较大值，"
                     + "或相邻采样同时增长至少 64 MiB 和 50%。", 12, color, false));
             add(alerts);
         }
-        TextView copyright = text("Guoge Android Memory Monitoring\n© 2026 Guoge Studios", 12, palette.secondary, false);
-        copyright.setGravity(Gravity.CENTER);
-        dynamic.addView(copyright);
     }
 
     private void renderProcesses() {
@@ -527,14 +641,20 @@ public final class MainActivity extends Activity {
             note("正在采集进程内存");
             return;
         }
+        if (!professional) {
+            renderSimpleApps();
+            return;
+        }
+        add(button("采集并导出全部进程 CSV", R.drawable.ic_download, true, this::chooseProcessExport));
         LinearLayout sorts = row();
         sorts.addView(button(byPss ? "PSS 排序" : "RSS 排序", null, false, () -> {
             byPss = !byPss;
+            preferences.edit().putBoolean("sort_pss", byPss).apply();
             processLimit = PAGE_SIZE;
             render();
         }));
         spaceHorizontal(sorts, 8);
-        String[] filters = {"全部进程", "应用 UID", "系统 UID"};
+        String[] filters = {"全部进程", "用户应用", "系统进程"};
         sorts.addView(button(filters[processFilter], null, false, () ->
                 new AlertDialog.Builder(this).setTitle("进程范围").setSingleChoiceItems(filters, processFilter,
                         (dialog, index) -> {
@@ -560,7 +680,7 @@ public final class MainActivity extends Activity {
         int limit = Math.min(matches.size(), processLimit);
         for (int i = 0; i < limit; i++) {
             Process process = matches.get(i);
-            String kind = process.system() ? "系统 UID" : "应用 UID";
+            String kind = process.system() ? "系统 · UID" : "应用 · UID";
             list.addView(item(process.name(), "PID " + process.pid() + " · " + kind + " " + process.uid()
                     + "\nPSS " + size(process.pssKb()) + " · RSS " + size(process.rssKb()),
                     size(process.value(byPss)), () -> detail(process)));
@@ -571,6 +691,92 @@ public final class MainActivity extends Activity {
             processLimit += PAGE_SIZE;
             render();
         }));
+    }
+
+    private void renderSimpleApps() {
+        String query = processQuery.trim().toLowerCase(Locale.ROOT);
+        List<MemoryData.AppUsage> matches = new ArrayList<>();
+        for (MemoryData.AppUsage app : MemoryData.appUsage(snapshot.processes())) {
+            if (app.name().toLowerCase(Locale.ROOT).contains(query)) matches.add(app);
+        }
+        if (matches.isEmpty()) {
+            note(query.isEmpty() ? "暂时没有可读取的应用内存数据。" : "没有找到匹配的应用。");
+            return;
+        }
+        LinearLayout list = panel(palette.card, 22);
+        int limit = Math.min(processLimit, matches.size());
+        for (int i = 0; i < limit; i++) {
+            MemoryData.AppUsage app = matches.get(i);
+            String detail = app.measured() < app.processes() ? "部分进程无法读取" : "";
+            list.addView(item(app.name(), detail, size(app.pssKb()), null));
+            if (i + 1 < limit) divider(list);
+        }
+        add(list);
+        if (matches.size() > limit) add(button("显示更多应用", null, false, () -> {
+            processLimit += PAGE_SIZE;
+            render();
+        }));
+    }
+
+    private void renderSettings() {
+        LinearLayout display = panel(palette.card, 24);
+        coloredHeading(display, R.drawable.ic_settings, "显示与采样", palette.text);
+        space(display, 8);
+        display.addView(item("显示模式", professional ? "展示进程详情、内存指标与 CSV 导出"
+                : "查看可用内存和应用排名", professional ? "专业版" : "简洁版",
+                () -> new AlertDialog.Builder(this).setTitle("显示模式")
+                        .setSingleChoiceItems(new String[] {"简洁版", "专业版"}, professional ? 1 : 0,
+                                (dialog, index) -> {
+                                    professional = index == 1;
+                                    preferences.edit().putBoolean("professional", professional).apply();
+                                    processLimit = PAGE_SIZE;
+                                    dialog.dismiss();
+                                    render();
+                                }).setNegativeButton("取消", null).show()));
+        display.addView(item("自动刷新间隔", "应用处于前台时", SAMPLE_SECONDS[sampleChoice] + " 秒",
+                () -> new AlertDialog.Builder(this).setTitle("自动刷新间隔")
+                        .setSingleChoiceItems(new String[] {"5 秒", "10 秒", "30 秒"}, sampleChoice,
+                                (dialog, index) -> {
+                                    sampleChoice = index;
+                                    preferences.edit().putInt("interval", index).apply();
+                                    handler.removeCallbacks(tick);
+                                    requestSample(false);
+                                    dialog.dismiss();
+                                    render();
+                                }).setNegativeButton("取消", null).show()));
+        display.addView(item("内存异常提示", "在首页提示高占用或快速增长的应用",
+                showAlerts ? "开启" : "关闭", () -> {
+                    showAlerts = !showAlerts;
+                    preferences.edit().putBoolean("alerts", showAlerts).apply();
+                    render();
+                }));
+        display.addView(item("页面切换动效", "控制底部导航的过渡动画",
+                animatePages ? "开启" : "关闭", () -> {
+                    animatePages = !animatePages;
+                    preferences.edit().putBoolean("animations", animatePages).apply();
+                    render();
+                }));
+        add(display);
+
+        LinearLayout help = panel(palette.card, 24);
+        coloredHeading(help, R.drawable.ic_history, "内置文档", palette.text);
+        help.addView(item("使用教程", "授权、看图、导出和恢复应用", "",
+                () -> showGuide("使用教程", R.string.guide)));
+        divider(help);
+        help.addView(item("名词对照", "RAM、PSS、RSS、PSI 等指标", "",
+                () -> showGuide("名词对照", R.string.glossary)));
+        add(help);
+    }
+
+    private void showGuide(String title, int resource) {
+        ScrollView body = new ScrollView(this);
+        TextView doc = text(getString(resource), 15, palette.text, false);
+        doc.setPadding(dp(22), dp(8), dp(22), dp(16));
+        doc.setLineSpacing(dp(4), 1f);
+        doc.setTextIsSelectable(true);
+        body.addView(doc);
+        new AlertDialog.Builder(this).setTitle(title).setView(body)
+                .setPositiveButton("关闭", null).show();
     }
 
     private void detail(Process process) {
@@ -600,12 +806,13 @@ public final class MainActivity extends Activity {
     private void renderFreeze() {
         boolean root = access.mode() == Access.Mode.ROOT;
         if (!freezeStatus.isEmpty()) note(freezeStatus);
+        if (!journalError.isEmpty()) note(journalError);
         if (!root) {
             note("批量冻结和恢复需要 Root 授权。");
             add(button("选择授权", R.drawable.ic_key, true, this::showAccess));
         }
         if (overview == null) {
-            note("正在读取应用状态");
+            if (journalError.isEmpty()) note("正在读取应用状态");
             return;
         }
         List<String> all = new ArrayList<>();
@@ -628,14 +835,17 @@ public final class MainActivity extends Activity {
             frozen.addView(restore);
         }
         add(frozen);
-        if (!root) return;
+        if (!candidatesLoaded) {
+            if (!candidateReadFailed) note("正在读取可冻结应用");
+            return;
+        }
 
         TextView execute = button(working ? "正在处理批量操作"
                 : getString(R.string.freeze_selected, selected.size()),
-                R.drawable.ic_freeze, true, () -> confirm(new ArrayList<>(selected), false));
+                null, true, () -> confirm(new ArrayList<>(selected), false));
         execute.setEnabled(!working && !selected.isEmpty());
-        add(execute);
-        note("冻结会停用所选应用，并影响其启动及通知。应用列表仅包含可从桌面启动且符合冻结条件的第三方应用。");
+        if (root) add(execute);
+        note("冻结后应用暂时无法启动或收发通知。列表已排除系统和受保护应用。");
 
         String query = freezeQuery.trim().toLowerCase(Locale.ROOT);
         List<FreezeRepository.Candidate> matches = new ArrayList<>();
@@ -652,7 +862,8 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < limit; i++) {
             FreezeRepository.Candidate app = matches.get(i);
             LinearLayout pair = row();
-            pair.addView(item(app.label(), app.id(), "", null), new LinearLayout.LayoutParams(0, -2, 1));
+            pair.addView(item(app.label(), professional ? app.id() : "", "", null),
+                    new LinearLayout.LayoutParams(0, -2, 1));
             CheckBox check = new CheckBox(this);
             check.setButtonTintList(new ColorStateList(new int[][] {{android.R.attr.state_checked}, {}},
                     new int[] {palette.primary, palette.secondary}));
@@ -665,7 +876,7 @@ public final class MainActivity extends Activity {
                 execute.setText(getString(R.string.freeze_selected, selected.size()));
                 execute.setEnabled(!selected.isEmpty() && !working);
             });
-            pair.addView(check, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            if (root) pair.addView(check, new LinearLayout.LayoutParams(dp(48), dp(48)));
             list.addView(pair);
             if (i + 1 < limit) divider(list);
         }
@@ -715,6 +926,7 @@ public final class MainActivity extends Activity {
     }
 
     private void renderHistory() {
+        if (!journalError.isEmpty()) note(journalError);
         if (overview == null || overview.events().isEmpty()) {
             note(overview == null ? "正在读取操作日志" : "暂无冻结或恢复记录。");
             return;
@@ -757,35 +969,111 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseExport() {
+        chooseCsv(EXPORT_REQUEST, "GAMM-operations.csv");
+    }
+
+    private void chooseProcessExport() {
+        Access.Mode source = access.mode();
+        if (!professional || source == Access.Mode.LOCAL || capturingExport || pendingProcessCsv != null) return;
+        capturingExport = true;
+        message("正在采集全部可读进程");
+        WORK.execute(() -> {
+            File cache = null;
+            boolean ready = false;
+            try {
+                Snapshot data = memory.sample(source, null, true);
+                if (!data.processes().isEmpty() && source == access.mode()) {
+                    cache = File.createTempFile("gamm-processes-", ".csv", getCacheDir());
+                    try (OutputStreamWriter writer = new OutputStreamWriter(
+                            Files.newOutputStream(cache.toPath()), StandardCharsets.UTF_8)) {
+                        writer.write('\uFEFF');
+                        ProcessCsv.write(data, writer);
+                    }
+                    ready = true;
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Leave the destination untouched if sampling or preparation fails.
+            }
+            File captured = cache;
+            boolean success = ready;
+            handler.post(() -> {
+                capturingExport = false;
+                if (destroyed || !success) {
+                    removeExport(captured);
+                    message("未能准备进程快照，请检查授权或本机存储后重试");
+                    return;
+                }
+                pendingProcessCsv = captured;
+                if (!chooseCsv(PROCESS_EXPORT_REQUEST, "GAMM-processes-" + System.currentTimeMillis() + ".csv")) {
+                    pendingProcessCsv = null;
+                    removeExport(captured);
+                }
+            });
+        });
+    }
+
+    private boolean chooseCsv(int request, String name) {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/csv")
-                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "GAMM-operations.csv");
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, name);
         try {
-            startActivityForResult(intent, EXPORT_REQUEST);
+            startActivityForResult(intent, request);
+            return true;
         } catch (android.content.ActivityNotFoundException e) {
             message("设备没有可用的文件选择器");
+            return false;
         }
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
-        if (requestCode != EXPORT_REQUEST || resultCode != RESULT_OK || result == null
-                || result.getData() == null) return;
+        boolean processes = requestCode == PROCESS_EXPORT_REQUEST;
+        if (!processes && requestCode != EXPORT_REQUEST) return;
+        File csv = processes ? pendingProcessCsv : null;
+        if (processes) pendingProcessCsv = null;
+        if (resultCode != RESULT_OK || result == null || result.getData() == null) {
+            removeExport(csv);
+            return;
+        }
+        if (processes && (csv == null || !csv.isFile())) {
+            message("临时进程快照已失效，请重新采集");
+            return;
+        }
         Uri uri = result.getData();
         WORK.execute(() -> {
             String status;
             try (OutputStream stream = getContentResolver().openOutputStream(uri, "wt")) {
                 if (stream == null) throw new IOException("No output stream");
-                try (OutputStreamWriter writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8)) {
-                    writer.write('\uFEFF');
-                    freezes.export(writer);
+                if (processes) {
+                    try (InputStream input = Files.newInputStream(csv.toPath())) {
+                        byte[] buffer = new byte[8192];
+                        for (int count; (count = input.read(buffer)) != -1; ) {
+                            stream.write(buffer, 0, count);
+                        }
+                    }
+                } else {
+                    try (OutputStreamWriter writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8)) {
+                        writer.write('\uFEFF');
+                        freezes.export(writer);
+                    }
                 }
-                status = "操作日志已导出";
+                status = processes ? "进程内存快照已导出" : "操作日志已导出";
             } catch (IOException | RuntimeException e) {
                 status = "导出失败，请检查保存位置";
+            } finally {
+                removeExport(csv);
             }
             String exported = status;
             handler.post(() -> message(exported));
         });
+    }
+
+    private static void removeExport(File csv) {
+        if (csv == null) return;
+        try {
+            Files.deleteIfExists(csv.toPath());
+        } catch (IOException ignored) {
+            // The system can clean up files left in the application cache.
+        }
     }
 
     private void showAccess() {
@@ -834,7 +1122,7 @@ public final class MainActivity extends Activity {
         row.setPadding(dp(4), dp(9), dp(4), dp(9));
         LinearLayout copy = column();
         copy.addView(text(name, 15, palette.text, true));
-        copy.addView(text(description, 12, palette.secondary, false));
+        if (!description.isEmpty()) copy.addView(text(description, 12, palette.secondary, false));
         row.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
         if (!trailing.isEmpty()) {
             TextView value = text(trailing, 13, palette.primary, true);
@@ -894,6 +1182,7 @@ public final class MainActivity extends Activity {
             }
         };
         button.setText(label);
+        button.setIncludeFontPadding(false);
         button.setTextSize(13);
         button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         button.setGravity(Gravity.CENTER);
@@ -909,9 +1198,12 @@ public final class MainActivity extends Activity {
         if (resource != null) {
             android.graphics.drawable.Drawable drawable = getDrawable(resource).mutate();
             drawable.setBounds(0, 0, dp(17), dp(17));
-            drawable.setTint(foreground);
-            button.setCompoundDrawablesRelative(drawable, null, null, null);
-            button.setCompoundDrawablePadding(dp(6));
+            drawable.setTintList(button.getTextColors());
+            SpannableString caption = new SpannableString("\uFFFC\u00A0 " + label);
+            caption.setSpan(new ImageSpan(drawable, DynamicDrawableSpan.ALIGN_CENTER), 0, 1,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            button.setText(caption);
+            button.setContentDescription(label);
         }
         button.setOnClickListener(v -> click.run());
         return button;
@@ -931,6 +1223,7 @@ public final class MainActivity extends Activity {
 
     private ImageView icon(int resource, int color) {
         ImageView icon = new ImageView(this);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         icon.setImageResource(resource);
         icon.setImageTintList(ColorStateList.valueOf(color));
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);

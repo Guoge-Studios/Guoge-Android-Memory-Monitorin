@@ -8,7 +8,7 @@ public final class MonitorService extends IMonitorService.Stub {
 
     @Override public Bundle read(int operation, int pid) {
         return CommandRunner.run("/system/bin/sh", Commands.read(operation, pid), 10,
-                operation == Commands.PSS || operation == Commands.PROCESSES).toBundle();
+                operation == Commands.PSS).toBundle();
     }
 
     @Override public void destroy() {

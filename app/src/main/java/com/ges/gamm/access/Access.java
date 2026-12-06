@@ -167,8 +167,7 @@ public final class Access implements AutoCloseable {
     public CommandRunner.Result read(Mode source, int operation, int pid) {
         if (source != mode) return unavailable();
         if (source == Mode.ROOT) {
-            return runRoot(Commands.read(operation, pid), operation == Commands.PSS
-                    || operation == Commands.PROCESSES);
+            return runRoot(Commands.read(operation, pid), operation == Commands.PSS);
         }
         IMonitorService connected = service;
         if (source != Mode.ADB || connected == null) return unavailable();

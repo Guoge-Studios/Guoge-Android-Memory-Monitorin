@@ -2,6 +2,8 @@ package com.ges.gamm.memory;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import com.ges.gamm.access.Access;
 import com.ges.gamm.access.CommandRunner.Result;
 import com.ges.gamm.access.Commands;
@@ -11,16 +13,21 @@ import java.io.BufferedReader;
 import java.io.FileReader;
 import java.io.IOException;
 import java.util.Collections;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 
 public final class MemoryRepository {
     private final ActivityManager manager;
     private final Access access;
+    private final PackageManager packages;
 
     public MemoryRepository(Context context, Access access) {
         manager = context.getSystemService(ActivityManager.class);
         this.access = access;
+        packages = context.getPackageManager();
     }
 
     public Snapshot sample(Access.Mode mode, Snapshot previous, boolean includeProcesses) {
@@ -51,7 +58,7 @@ public final class MemoryRepository {
                 Result ps = access.read(mode, Commands.PROCESSES, 0);
                 Map<Integer, MemoryData.Pss> totals = pss.ok()
                         ? MemoryData.pss(pss.output()) : Collections.emptyMap();
-                processes = ps.ok() ? MemoryData.processes(ps.output(), totals) : Collections.emptyList();
+                processes = ps.ok() ? classify(MemoryData.processes(ps.output(), totals)) : Collections.emptyList();
                 Snapshot baseline = sameMode && System.currentTimeMillis() - previous.timestamp() <= 45_000
                         ? previous : null;
                 alerts = MemoryData.alerts(baseline, processes, info.totalMem / 1024);
@@ -66,6 +73,22 @@ public final class MemoryRepository {
         return new Snapshot(System.currentTimeMillis(), mode, info.totalMem / 1024, info.availMem / 1024,
                 info.threshold / 1024, info.lowMemory, Collections.unmodifiableMap(fields), some, full,
                 zram[0], zram[1], zram[2], processes, alerts, status);
+    }
+
+    private List<Process> classify(List<Process> processes) {
+        Set<Integer> systemAppIds = new HashSet<>();
+        for (ApplicationInfo app : packages.getInstalledApplications(0)) {
+            if ((app.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0) {
+                systemAppIds.add(app.uid % 100000);
+            }
+        }
+        List<Process> classified = new ArrayList<>(processes.size());
+        for (Process process : processes) {
+            boolean system = process.system() || systemAppIds.contains(process.uid() % 100000);
+            classified.add(new Process(process.pid(), process.uid(), process.name(),
+                    process.rssKb(), process.pssKb(), system));
+        }
+        return Collections.unmodifiableList(classified);
     }
 
     public String detail(Access.Mode mode, Process process) {

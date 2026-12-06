@@ -18,8 +18,10 @@ public final class MemoryData {
 
     private MemoryData() {}
 
-    public record Process(int pid, int uid, String name, long rssKb, long pssKb) {
-        public boolean system() { return uid % 100000 < 10000; }
+    public record Process(int pid, int uid, String name, long rssKb, long pssKb, boolean system) {
+        Process(int pid, int uid, String name, long rssKb, long pssKb) {
+            this(pid, uid, name, rssKb, pssKb, uid % 100000 < 10000);
+        }
         public String key() { return pid + ":" + uid + ":" + name; }
         public long value(boolean byPss) { return byPss ? pssKb : rssKb; }
     }
@@ -30,6 +32,23 @@ public final class MemoryData {
     }
 
     public record Alert(AppUsage app, long growthKb, boolean heavy) {}
+
+    public record Breakdown(long systemKb, long appsKb, long unknownKb, long excessKb, int measured) {}
+
+    public static Breakdown breakdown(Snapshot snapshot) {
+        long system = 0, apps = 0;
+        int measured = 0;
+        for (Process process : snapshot.processes()) {
+            if (process.pssKb() < 0) continue;
+            if (process.system()) system += process.pssKb();
+            else apps += process.pssKb();
+            measured++;
+        }
+        long used = Math.max(0, snapshot.totalKb() - snapshot.availableKb());
+        long difference = used - system - apps;
+        return new Breakdown(system, apps, Math.max(0, difference), Math.max(0, -difference), measured);
+    }
+
 
     private static final class AppSample {
         final int uid;
