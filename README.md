@@ -29,7 +29,7 @@ GAMM 是面向 Android 12 及以上版本的本机内存监控工具。包名为
 
 推送分支、提交 PR 或手动触发后，Android CI 会运行测试、Lint、Debug 和 Release 构建。运行结束后可在 GitHub Actions 的 Artifacts 中下载 `GAMM-debug-APK`，其中包含可安装的 Debug APK 和 SHA-256。GitHub 托管运行器会生成 Debug 签名。签名不同时，Android 会拒绝直接覆盖安装之前的 APK。
 
-发布版签名在 GitHub 仓库的 Actions secrets 中配置以下变量，然后推送 `v*` 标签。成功后下载 `GAMM-release-APK`。
+发布版签名在 GitHub 仓库的 Actions secrets 中配置以下变量，然后推送与版本号一致的 `v*` 标签。CI 会构建并验证签名 APK，将 APK 和 SHA-256 校验和发布到 GitHub Release，也会上传 `GAMM-release-APK` 构建产物。
 
 | Secret | 用途 |
 | --- | --- |

@@ -630,7 +630,8 @@ public final class MainActivity extends Activity {
         add(frozen);
         if (!root) return;
 
-        TextView execute = button(working ? "正在处理批量操作" : "一键冻结所选（" + selected.size() + "）",
+        TextView execute = button(working ? "正在处理批量操作"
+                : getString(R.string.freeze_selected, selected.size()),
                 R.drawable.ic_freeze, true, () -> confirm(new ArrayList<>(selected), false));
         execute.setEnabled(!working && !selected.isEmpty());
         add(execute);
@@ -661,7 +662,7 @@ public final class MainActivity extends Activity {
             check.setOnCheckedChangeListener((view, checked) -> {
                 if (checked) selected.add(app.id());
                 else selected.remove(app.id());
-                execute.setText("一键冻结所选（" + selected.size() + "）");
+                execute.setText(getString(R.string.freeze_selected, selected.size()));
                 execute.setEnabled(!selected.isEmpty() && !working);
             });
             pair.addView(check, new LinearLayout.LayoutParams(dp(48), dp(48)));
